@@ -77,9 +77,9 @@ class SupplierRecommendation(BaseModel):
 
 def classify_freshness_status(score: int, remaining_days: float) -> FreshnessStatus:
     """Classify produce freshness from combined score and remaining shelf life."""
-    if score < 40 or remaining_days <= 0.75:
+    if score < 40 or remaining_days <= 0.5:
         return "KRITIS"
-    if score < 70 or remaining_days <= 1.75:
+    if score < 70 or remaining_days <= 1.0:
         return "MULAI_LAYU"
     return "SEGAR"
 
@@ -242,7 +242,7 @@ def route_agent_mode(
     restock_blocked: bool = False,
 ) -> AgentMode:
     """Route a produce batch deterministically to MODE_REM, MODE_GAS, or NORMAL."""
-    if freshness.status in ("MULAI_LAYU", "KRITIS") or freshness.remaining_days <= 1.5:
+    if freshness.status in ("MULAI_LAYU", "KRITIS") or freshness.remaining_days <= 1.0:
         return "MODE_REM"
     if restock_blocked:
         return "NORMAL"
@@ -251,3 +251,10 @@ def route_agent_mode(
     if stock_kg <= min_stock_kg * supply_risk_multiplier:
         return "MODE_GAS"
     return "NORMAL"
+
+
+def recommend_apply_timing(freshness: FreshnessAssessment) -> Literal["IMMEDIATE", "NEXT_DAY"]:
+    """Recommend immediate markdown for critical produce, or next-morning rollout when slightly more stable."""
+    if freshness.status == "KRITIS" or freshness.remaining_days <= 1.0:
+        return "IMMEDIATE"
+    return "NEXT_DAY"
