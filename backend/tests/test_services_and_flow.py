@@ -269,3 +269,51 @@ def test_unit_sync_between_shelf_checkout_and_vision_observe():
     wortel_synced = next(p for p in obs.json()["products"] if p["sku"] == "VEG-WRT-03")
     assert wortel_synced["stock_units"] == 170
     assert wortel_synced["freshness_status"] == "MULAI_LAYU"
+
+
+def test_next_day_scheduled_promo_executes_when_due_or_triggered():
+    repo.reset_demo_data()
+    draft = client.post("/api/agent/draft", json={"batch_id": "batch-tomat-04", "vision_score": 42})
+    run_id = draft.json()["id"]
+
+    # Schedule for a past timestamp -> auto-executes on storefront fetch
+    sched = client.post(
+        "/api/agent/decide",
+        json={
+            "run_id": run_id,
+            "action": "approve",
+            "apply_timing": "NEXT_DAY",
+            "scheduled_for": "2025-01-01T06:00:00+07:00",
+        },
+        headers={"Idempotency-Key": "idem-sched-due-1"},
+    )
+    assert sched.status_code == 200
+    assert sched.json()["run"]["state"] == "SCHEDULED"
+
+    products = client.get("/api/storefront/products").json()["products"]
+    tomat = next(p for p in products if p["sku"] == "VEG-TMT-01")
+    assert tomat["active_price_idr"] < 16000
+    assert tomat["restock_blocked"] is True
+    assert client.get(f"/api/agent/runs/{run_id}").json()["state"] == "EXECUTED"
+
+    # Future schedule stays inactive until force-triggered via /api/agent/scheduled/run
+    repo.reset_demo_data()
+    draft2 = client.post("/api/agent/draft", json={"batch_id": "batch-kangkung-11", "vision_score": 35})
+    run2_id = draft2.json()["id"]
+    sched2 = client.post(
+        "/api/agent/decide",
+        json={
+            "run_id": run2_id,
+            "action": "approve",
+            "apply_timing": "NEXT_DAY",
+            "scheduled_for": "2099-01-01T06:00:00+07:00",
+        },
+        headers={"Idempotency-Key": "idem-sched-future-1"},
+    )
+    assert sched2.status_code == 200
+    trigger = client.post("/api/agent/scheduled/run", json={"run_id": run2_id, "force": True})
+    assert trigger.status_code == 200
+    assert trigger.json()["executed_count"] == 1
+    kangkung = next(p for p in trigger.json()["products"] if p["sku"] == "VEG-KNG-05")
+    assert kangkung["active_price_idr"] < 11000
+    assert kangkung["restock_blocked"] is True

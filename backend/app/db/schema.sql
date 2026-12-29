@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL REFERENCES inventory_batches(id) ON DELETE CASCADE,
     mode TEXT NOT NULL CHECK (mode IN ('NORMAL', 'MODE_GAS', 'MODE_REM')),
-    state TEXT NOT NULL CHECK (state IN ('SCANNED', 'ANALYZED', 'PENDING_APPROVAL', 'SCHEDULED', 'EXECUTED', 'REJECTED')),
+    state TEXT NOT NULL CHECK (state IN ('SCANNED', 'ANALYZED', 'NORMAL', 'PENDING_APPROVAL', 'SCHEDULED', 'EXECUTED', 'REJECTED')),
     idempotency_key TEXT UNIQUE,
     trace_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
     proposed_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_state_check;
+ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_state_check
+    CHECK (state IN ('SCANNED', 'ANALYZED', 'NORMAL', 'PENDING_APPROVAL', 'SCHEDULED', 'EXECUTED', 'REJECTED'));
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGSERIAL PRIMARY KEY,

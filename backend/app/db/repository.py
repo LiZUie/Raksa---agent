@@ -4,6 +4,7 @@ import copy
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,6 +23,19 @@ def _iso(val: Any) -> str:
     if isinstance(val, datetime):
         return val.astimezone(timezone.utc).isoformat()
     return str(val)
+
+
+def _json_safe(val: Any) -> Any:
+    """Convert PostgreSQL Decimal/datetime values into JSON-serializable primitives."""
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, datetime):
+        return _iso(val)
+    if isinstance(val, dict):
+        return {k: _json_safe(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_json_safe(v) for v in val]
+    return val
 
 
 def _kg_to_units(kg: float, units_per_kg: int) -> int:
@@ -1032,7 +1046,7 @@ class PostgresRepository:
                 VALUES (%s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (run_id, batch_id, mode, state, Json(trace_steps), Json(proposed_payload)),
+                (run_id, batch_id, mode, state, Json(_json_safe(trace_steps)), Json(_json_safe(proposed_payload))),
             ).fetchone()
             conn.commit()
         row["created_at"] = _iso(row["created_at"])
@@ -1198,13 +1212,13 @@ class PostgresRepository:
             params.append(idempotency_key)
         if proposed_payload is not None:
             updates.append("proposed_payload = %s")
-            params.append(Json(proposed_payload))
+            params.append(Json(_json_safe(proposed_payload)))
         if discussion_history is not None:
             updates.append("discussion_history = %s")
-            params.append(Json(discussion_history))
+            params.append(Json(_json_safe(discussion_history)))
         if final_payload is not None:
             updates.append("final_payload = %s")
-            params.append(Json(final_payload))
+            params.append(Json(_json_safe(final_payload)))
         params.append(run_id)
         with self._connect() as conn:
             row = conn.execute(
@@ -1288,7 +1302,7 @@ class PostgresRepository:
                     ),
                 )
             conn.commit()
-        return {"product": product, "bundle": created_bundle}
+        return _json_safe({"product": product, "bundle": created_bundle})
 
     def apply_mode_gas_mutation(self, batch_id: str, added_kg: float) -> dict[str, Any]:
         with self._connect() as conn:
@@ -1322,7 +1336,7 @@ class PostgresRepository:
             ).fetchone()
             conn.commit()
         batch["stock_kg"] = float(batch["stock_kg"])
-        return batch
+        return _json_safe(batch)
 
     def list_storefront_products(self) -> list[dict[str, Any]]:
         return self.get_inventory_snapshot()["products"]
@@ -1422,7 +1436,7 @@ class PostgresRepository:
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (run_id, event_type, actor, summary, artifact_pdf_url, telegram_status, Json(metadata or {})),
+                (run_id, event_type, actor, summary, artifact_pdf_url, telegram_status, Json(_json_safe(metadata or {}))),
             ).fetchone()
             conn.commit()
         row["created_at"] = _iso(row["created_at"])

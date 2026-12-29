@@ -173,6 +173,11 @@ class CheckoutRequest(BaseModel):
     items: list[CheckoutItem] = Field(min_length=1)
 
 
+class ScheduledExecuteRequest(BaseModel):
+    run_id: str | None = None
+    force: bool = True
+
+
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "local"
 
@@ -181,6 +186,71 @@ def _next_morning_wib_iso() -> str:
     wib = timezone(timedelta(hours=7))
     tomorrow = (datetime.now(wib) + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)
     return tomorrow.isoformat()
+
+
+def _is_schedule_due(scheduled_for: str | None) -> bool:
+    if not scheduled_for:
+        return False
+    try:
+        dt = datetime.fromisoformat(scheduled_for)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+async def _activate_scheduled_run(run: dict[str, Any]) -> dict[str, Any]:
+    """Execute a previously scheduled NEXT_DAY Mode REM run onto the storefront."""
+    proposed = run.get("proposed_payload") or {}
+    ctx = proposed["batch"]
+    fp = dict(run.get("final_payload") or {})
+    plan = fp.get("rescue_plan") or proposed.get("rescue_plan") or {}
+    discount_pct = float(plan.get("discount_pct", 0.0))
+    recommended_price = int(plan["recommended_price_idr"])
+    promo_label = fp.get("promo_label") or f"Fresh-Rescue -{int(round(discount_pct))}%"
+
+    mutation = repo.apply_mode_rem_mutation(
+        product_id=ctx["id"],
+        active_price_idr=recommended_price,
+        promo_label=promo_label,
+        restock_blocked=True,
+        bundle_product=fp.get("bundle_draft"),
+    )
+    pdf_url = fp.get("pdf_url")
+    tg_msg = (
+        f"[RAKSA Jadwal Aktif] {ctx['name']} kini aktif promo {promo_label} "
+        f"(Rp{recommended_price:,}/kg). Restock dikunci. PDF: {pdf_url or '-'}"
+    )
+    tg_res = await send_telegram_notification(tg_msg)
+    fp["mutation"] = mutation
+    fp["executed_at"] = datetime.now(timezone.utc).isoformat()
+    fp["execution_telegram"] = tg_res
+    updated = repo.update_agent_run(run_id=run["id"], state="EXECUTED", final_payload=fp)
+    audit = repo.append_audit_log(
+        run_id=run["id"],
+        event_type="MODE_REM_SCHEDULED_EXECUTED",
+        actor="scheduler",
+        summary=f"Jadwal Mode REM aktif pada {ctx['name']}: {promo_label}, RESTOCK_BLOCKED aktif.",
+        artifact_pdf_url=pdf_url,
+        telegram_status=tg_res["status"],
+        metadata=fp,
+    )
+    return {"run": updated, "audit": audit}
+
+
+async def _run_due_scheduled_runs(force: bool = False, run_id: str | None = None) -> list[dict[str, Any]]:
+    scheduled = repo.list_agent_runs(state="SCHEDULED")
+    if not scheduled:
+        return []
+    results: list[dict[str, Any]] = []
+    for run in scheduled:
+        if run_id and run["id"] != run_id:
+            continue
+        scheduled_for = (run.get("final_payload") or {}).get("scheduled_for")
+        if force or _is_schedule_due(scheduled_for):
+            results.append(await _activate_scheduled_run(run))
+    return results
 
 
 def _to_supplier_candidates(rows: list[dict[str, Any]]) -> list[SupplierCandidate]:
@@ -340,7 +410,8 @@ def health_check() -> dict[str, str]:
 
 
 @app.get("/api/inventory/demo")
-def get_demo_inventory() -> dict[str, Any]:
+async def get_demo_inventory() -> dict[str, Any]:
+    await _run_due_scheduled_runs(force=False)
     return repo.get_inventory_snapshot()
 
 
@@ -669,6 +740,7 @@ async def decide_agent_run(
                 "apply_timing": "NEXT_DAY",
                 "scheduled_for": scheduled_at,
                 "rescue_plan": plan.model_dump(),
+                "promo_label": promo_label,
                 "bundle_draft": bundle_payload,
                 "pdf_url": pdf_url,
                 "telegram": tg_res,
@@ -768,8 +840,28 @@ async def decide_agent_run(
     return {"status": "executed", "run": updated, "audit": audit}
 
 
+@app.post("/api/agent/scheduled/run")
+async def execute_scheduled_runs(
+    request: Request,
+    req: ScheduledExecuteRequest | None = None,
+) -> dict[str, Any]:
+    """Execute due NEXT_DAY scheduled runs automatically or force-trigger them for demo."""
+    rate_limiter.check(_client_ip(request))
+    payload = req or ScheduledExecuteRequest()
+    executed = await _run_due_scheduled_runs(force=payload.force, run_id=payload.run_id)
+    if payload.run_id and not executed:
+        raise HTTPException(status_code=404, detail=f"Jadwal run {payload.run_id} tidak ditemukan atau sudah dieksekusi.")
+    return {
+        "status": "completed",
+        "executed_count": len(executed),
+        "executed": executed,
+        "products": repo.list_storefront_products(),
+    }
+
+
 @app.get("/api/storefront/products")
-def get_storefront_products() -> dict[str, Any]:
+async def get_storefront_products() -> dict[str, Any]:
+    await _run_due_scheduled_runs(force=False)
     return {"products": repo.list_storefront_products()}
 
 
@@ -797,7 +889,8 @@ async def checkout_storefront(req: CheckoutRequest) -> dict[str, Any]:
 
 
 @app.get("/api/alerts")
-def get_proactive_alerts() -> dict[str, Any]:
+async def get_proactive_alerts() -> dict[str, Any]:
+    await _run_due_scheduled_runs(force=False)
     logs = [log for log in repo.list_audit_logs(limit=100) if log["event_type"] == "PROACTIVE_ALERT"]
     return {
         "pending_runs": repo.list_agent_runs(state="PENDING_APPROVAL"),

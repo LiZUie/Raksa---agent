@@ -18,7 +18,7 @@ async def send_telegram_notification(message: str) -> dict[str, str]:
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 url,
                 json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
@@ -26,5 +26,5 @@ async def send_telegram_notification(message: str) -> dict[str, str]:
             resp.raise_for_status()
         return {"status": "SENT", "preview": message}
     except Exception as exc:
-        logger.warning("Telegram webhook gagal (%s), dicatat sebagai FAILED_FALLBACK.", exc)
+        logger.warning("Telegram webhook gagal (%r), dicatat sebagai FAILED_FALLBACK.", exc)
         return {"status": "FAILED_FALLBACK", "preview": message}
