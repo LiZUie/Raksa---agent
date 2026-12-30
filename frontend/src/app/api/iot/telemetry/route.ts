@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
-import { appendAudit, getDb, refreshLiveWeather } from '@/lib/store';
+import {
+  backendFetch,
+  fetchBackendStoreSnapshot,
+  getBackendBaseUrl,
+  getBridgeState,
+} from '@/lib/backend-bridge';
 import { calculateDecayMultiplier, recalibrateProductWithTelemetry } from '@/lib/quant-engine';
+import { appendAudit, getDb, refreshLiveWeather } from '@/lib/store';
 
 export async function POST(request: Request) {
   try {
@@ -22,9 +28,48 @@ export async function POST(request: Request) {
     }
 
     const bay = body.bay || 'Chiller B2';
-    const weather = await refreshLiveWeather(Boolean(body.force_rain));
     const multiplier = calculateDecayMultiplier(tempC, humidityPct);
 
+    if (getBackendBaseUrl()) {
+      const bridge = getBridgeState();
+      bridge.forceRain = Boolean(body.force_rain);
+
+      await backendFetch('/api/iot/telemetry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          zone_name: bay,
+          temperature_c: Number(tempC.toFixed(1)),
+          humidity_pct: Math.round(humidityPct),
+          source: bridge.forceRain ? 'simulator_rain' : 'simulator',
+        }),
+      });
+
+      const snap = await fetchBackendStoreSnapshot();
+      const weather = bridge.forceRain
+        ? { ...snap.weather, precipitation_mm: 12.4, condition: 'Hujan Lebat (Simulasi)', rain_risk: true }
+        : snap.weather;
+      const latest = snap.telemetry[snap.telemetry.length - 1] || {
+        id: `iot-${Date.now()}`,
+        bay,
+        temperature_c: Number(tempC.toFixed(1)),
+        humidity_pct: Math.round(humidityPct),
+        weather_condition: weather.condition,
+        weather_rain_mm: weather.precipitation_mm,
+        decay_multiplier: multiplier,
+        recorded_at: new Date().toISOString(),
+      };
+
+      return NextResponse.json({
+        ok: true,
+        reading: latest,
+        weather,
+        products: snap.products,
+        telemetry: snap.telemetry,
+      });
+    }
+
+    const weather = await refreshLiveWeather(Boolean(body.force_rain));
     const db = getDb();
     const reading = {
       id: `iot-${Date.now()}`,
@@ -42,7 +87,6 @@ export async function POST(request: Request) {
       db.iot_telemetry = db.iot_telemetry.slice(-18);
     }
 
-    // Recalibrate matching bay (or target product) batches
     db.products = db.products.map((p) => {
       if (p.category === 'Paket Hemat') return p;
       const shouldUpdate = body.target_product_id

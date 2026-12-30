@@ -1,6 +1,16 @@
 import { NextResponse } from 'next/server';
-import { appendAudit, getDb } from '@/lib/store';
+import {
+  backendFetch,
+  buildFrontendAgentRun,
+  fetchBackendStoreSnapshot,
+  getBackendBaseUrl,
+  getBridgeState,
+  registerPdfUrl,
+  type BackendAgentRunRaw,
+  type BackendAuditRaw,
+} from '@/lib/backend-bridge';
 import { formatIdr } from '@/lib/quant-engine';
+import { appendAudit, getDb } from '@/lib/store';
 
 async function dispatchTelegram(text: string): Promise<{ ok: boolean; log: string }> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -25,18 +35,99 @@ async function dispatchTelegram(text: string): Promise<{ ok: boolean; log: strin
   }
   return {
     ok: true,
-    log: `Webhook Telegram tercatat (Mode Simulasi Lokal · siap aktif begitu TELEGRAM_BOT_TOKEN diisi)`,
+    log: 'Webhook Telegram tercatat (Mode Simulasi Lokal · siap aktif begitu TELEGRAM_BOT_TOKEN diisi)',
   };
 }
 
 export async function POST(request: Request) {
   try {
-    const idempotencyKey = request.headers.get('Idempotency-Key') || request.headers.get('idempotency-key');
+    const idempotencyKey =
+      request.headers.get('Idempotency-Key') ||
+      request.headers.get('idempotency-key') ||
+      `raksa-${Date.now()}`;
     const body = (await request.json()) as {
       run_id: string;
       decision: 'approve' | 'reject';
       reason?: string;
     };
+
+    if (getBackendBaseUrl()) {
+      const bridge = getBridgeState();
+      const ov = bridge.overrides[body.run_id];
+      const cachedRun = bridge.runs[body.run_id];
+
+      const overrides: Record<string, unknown> = {};
+      if (ov?.discount_pct !== undefined) overrides.discount_pct = ov.discount_pct;
+      if (ov?.enable_bundle && ov.bundle_price_idr && cachedRun) {
+        const curProd = cachedRun.proposed_payload.product_id;
+        overrides.bundle_name = ov.bundle_name || `Paket Hemat ${cachedRun.proposed_payload.product_name}`;
+        overrides.bundle_price_idr = ov.bundle_price_idr;
+        overrides.bundle_items = [
+          {
+            sku: curProd === 'prod-kangkung' ? 'VEG-KNG-05' : curProd === 'prod-bayam' ? 'VEG-BYM-02' : 'VEG-TMT-01',
+            name: cachedRun.proposed_payload.product_name,
+            hpp_idr: cachedRun.proposed_payload.mode === 'MODE_REM' ? cachedRun.proposed_payload.hpp_per_kg : 10000,
+            qty_kg: 0.5,
+          },
+          {
+            sku: ov.bundle_partner_sku || 'VEG-WRT-03',
+            name: ov.bundle_partner_name || 'Wortel Brastagi',
+            hpp_idr: ov.bundle_partner_hpp_idr || 9000,
+            qty_kg: 0.5,
+          },
+        ];
+      }
+      if (ov?.reorder_qty_kg !== undefined) overrides.reorder_qty_kg = ov.reorder_qty_kg;
+      if (ov?.supplier_id) overrides.supplier_id = ov.supplier_id;
+
+      const hasOverrides = Object.keys(overrides).length > 0;
+      const action = body.decision === 'reject' ? 'reject' : hasOverrides ? 'modify' : 'approve';
+
+      const res = await backendFetch<{
+        status: string;
+        run: BackendAgentRunRaw;
+        audit?: BackendAuditRaw;
+      }>('/api/agent/decide', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify({
+          run_id: body.run_id,
+          action,
+          apply_timing: 'IMMEDIATE',
+          overrides: hasOverrides ? overrides : undefined,
+          reason: body.reason,
+        }),
+      });
+
+      const snap = await fetchBackendStoreSnapshot();
+      const targetProd =
+        snap.products.find((p) => snap.rawProducts.find((r) => r.id === p.id && r.batch_id === res.run.batch_id)) ||
+        snap.products[0];
+      const pdfUrl = res.audit?.artifact_pdf_url || (res.run.final_payload?.pdf_url as string | undefined) || null;
+      const tgStatus = res.audit?.telegram_status || null;
+      const docId = registerPdfUrl(pdfUrl, res.run.id) || null;
+
+      const uiRun = buildFrontendAgentRun(res.run, targetProd, {
+        override: ov,
+        discussionMessages: cachedRun?.discussions,
+        pdfUrl,
+        telegramStatus: tgStatus,
+      });
+      bridge.runs[body.run_id] = uiRun;
+
+      return NextResponse.json({
+        ok: true,
+        idempotent_replay: res.status === 'idempotent_replay',
+        run: uiRun,
+        pdf_doc_id: docId,
+        telegram_log: tgStatus ? `Telegram Bot API: ${tgStatus}` : null,
+        products: snap.products,
+        audit_logs: snap.auditLogs,
+      });
+    }
 
     const db = getDb();
 
@@ -89,7 +180,6 @@ export async function POST(request: Request) {
       });
     }
 
-    // APPROVE & EXECUTE: Mutate Storefront DB + Generate Official PDF + Dispatch Telegram Webhook
     let docId: string | null = null;
     let telegramSummary = '';
 
@@ -97,7 +187,6 @@ export async function POST(request: Request) {
       const rem = run.proposed_payload;
       docId = `PDF-RESCUE-${Date.now().toString(36).toUpperCase()}`;
 
-      // Mutate primary product in live storefront
       db.products = db.products.map((p) => {
         if (p.id !== rem.product_id) return p;
         return {
@@ -109,7 +198,6 @@ export async function POST(request: Request) {
         };
       });
 
-      // If bundle enabled, also publish live Paket Masak Hemat to Storefront!
       if (rem.is_bundle && rem.bundle_name && rem.bundle_price) {
         const bundleId = `prod-bundle-${Date.now().toString(36)}`;
         db.products.unshift({
@@ -150,9 +238,10 @@ export async function POST(request: Request) {
           'Stok Diselamatkan': `${rem.stock_kg} kg`,
           'Status Restok': 'RESTOCK_BLOCKED',
           'Harga Normal': `${formatIdr(rem.normal_price)}/kg`,
-          'Harga Promo Aktif': rem.is_bundle && rem.bundle_price
-            ? `${rem.bundle_name} @ ${formatIdr(rem.bundle_price)}/paket`
-            : `${formatIdr(rem.proposed_price)}/kg (Diskon ${rem.discount_pct}%)`,
+          'Harga Promo Aktif':
+            rem.is_bundle && rem.bundle_price
+              ? `${rem.bundle_name} @ ${formatIdr(rem.bundle_price)}/paket`
+              : `${formatIdr(rem.proposed_price)}/kg (Diskon ${rem.discount_pct}%)`,
           'Batas Aman Modal (Floor)': `${formatIdr(rem.floor_price_per_kg)}/kg`,
           'Estimasi Nilai Diselamatkan': formatIdr(rem.value_rescued),
           'Risiko Rugi Jika Dibiarkan': formatIdr(rem.loss_if_ignored),

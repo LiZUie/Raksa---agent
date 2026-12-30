@@ -1,4 +1,12 @@
-import { appendAudit, getDb, refreshLiveWeather } from '@/lib/store';
+import {
+  backendFetch,
+  buildFrontendAgentRun,
+  getBackendBaseUrl,
+  getBridgeState,
+  mapBackendProduct,
+  type BackendAgentRunRaw,
+  type BackendProductRaw,
+} from '@/lib/backend-bridge';
 import {
   computeGasProposal,
   computeNormalProposal,
@@ -6,12 +14,77 @@ import {
   formatIdr,
   routeAgentMode,
 } from '@/lib/quant-engine';
+import { appendAudit, getDb, refreshLiveWeather } from '@/lib/store';
 import type { AgentRun, ProposedPayload, TraceStep } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
   const body = (await request.json()) as { product_id?: string };
+
+  if (getBackendBaseUrl()) {
+    try {
+      const inv = await backendFetch<{ products: BackendProductRaw[] }>('/api/inventory/demo');
+      const rawProd =
+        inv.products.find((p) => p.id === body.product_id || p.sku === body.product_id) ||
+        inv.products[0];
+      if (!rawProd || !rawProd.batch_id) {
+        return new Response(JSON.stringify({ ok: false, error: 'Batch produk tidak ditemukan.' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      const bridge = getBridgeState();
+      const draftRaw = await backendFetch<BackendAgentRunRaw>('/api/agent/draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          batch_id: rawProd.batch_id,
+          vision_score: rawProd.vision_score,
+          rain_mm_override: bridge.forceRain ? 15.0 : undefined,
+        }),
+      });
+
+      const uiProd = mapBackendProduct(rawProd);
+      const agentRun = buildFrontendAgentRun(draftRaw, uiProd);
+      bridge.runs[agentRun.id] = agentRun;
+      delete bridge.overrides[agentRun.id];
+
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          for (const stepObj of agentRun.trace) {
+            controller.enqueue(
+              encoder.encode(`event: step\ndata: ${JSON.stringify(stepObj)}\n\n`)
+            );
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          controller.enqueue(
+            encoder.encode(`event: complete\ndata: ${JSON.stringify(agentRun)}\n\n`)
+          );
+          controller.close();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Gagal menjalankan agent di backend.',
+        }),
+        { status: 502, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  }
+
   const db = getDb();
   const product = db.products.find((p) => p.id === body.product_id) || db.products[0];
   const weather = await refreshLiveWeather(db.weather.rain_risk);
@@ -56,8 +129,8 @@ export async function POST(request: Request) {
         mode === 'MODE_REM'
           ? 'Sisa umur simpan <= 2 hari atau status MULAI_LAYU/KRITIS. Mengaktifkan Fresh-Rescue Shield & blokir restok.'
           : mode === 'MODE_GAS'
-          ? `Stok ${product.stock_kg} kg mendekati/di bawah batas aman (${product.min_stock_kg} kg). Mengaktifkan Smart Procurement.`
-          : 'Kualitas segar dan stok aman. Tidak perlu intervensi diskon atau PO darurat.',
+            ? `Stok ${product.stock_kg} kg mendekati/di bawah batas aman (${product.min_stock_kg} kg). Mengaktifkan Smart Procurement.`
+            : 'Kualitas segar dan stok aman. Tidak perlu intervensi diskon atau PO darurat.',
       status: 'done',
     },
     {
@@ -67,8 +140,8 @@ export async function POST(request: Request) {
         proposal.mode === 'MODE_REM'
           ? `Floor harga aman ${formatIdr(proposal.floor_price_per_kg)}/kg. Rekomendasi diskon ${proposal.discount_pct}% (${formatIdr(proposal.proposed_price)}/kg) menyelamatkan ${formatIdr(proposal.value_rescued)}.`
           : proposal.mode === 'MODE_GAS'
-          ? `Pemasok terbaik: ${proposal.selected_supplier_name} (${formatIdr(proposal.unit_price)}/kg). Draf PO ${proposal.recommended_qty_kg} kg senilai ${formatIdr(proposal.total_po_cost)}.`
-          : proposal.message,
+            ? `Pemasok terbaik: ${proposal.selected_supplier_name} (${formatIdr(proposal.unit_price)}/kg). Draf PO ${proposal.recommended_qty_kg} kg senilai ${formatIdr(proposal.total_po_cost)}.`
+            : proposal.message,
       status: 'done',
     },
     {
@@ -120,8 +193,8 @@ export async function POST(request: Request) {
               proposal.mode === 'MODE_REM'
                 ? `Mode REM aktif untuk ${product.name} (${product.batch_code}). Saya rekomendasikan diskon ${proposal.discount_pct}% menjadi ${formatIdr(proposal.proposed_price)}/kg agar tetap untung ${formatIdr(proposal.projected_margin_per_kg)}/kg di atas modal. Anda bisa geser slider atau tanyakan skenario paket hemat di sini.`
                 : proposal.mode === 'MODE_GAS'
-                ? `Mode GAS aktif untuk ${product.name}. Pemasok terbaik adalah ${proposal.selected_supplier_name} (${formatIdr(proposal.unit_price)}/kg, jarak ${proposal.ranked_suppliers[0]?.distance_km} km). Draf PO ${proposal.recommended_qty_kg} kg siap ditinjau sebelum diterbitkan.`
-                : proposal.message,
+                  ? `Mode GAS aktif untuk ${product.name}. Pemasok terbaik adalah ${proposal.selected_supplier_name} (${formatIdr(proposal.unit_price)}/kg, jarak ${proposal.ranked_suppliers[0]?.distance_km} km). Draf PO ${proposal.recommended_qty_kg} kg siap ditinjau sebelum diterbitkan.`
+                  : proposal.message,
             timestamp: now,
           },
         ],

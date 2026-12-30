@@ -1,7 +1,39 @@
 import { NextResponse } from 'next/server';
-import { appendAudit, getDb, resetDb } from '@/lib/store';
+import {
+  backendFetch,
+  getBackendBaseUrl,
+  getBridgeState,
+  mapBackendProduct,
+  type BackendProductRaw,
+} from '@/lib/backend-bridge';
 import { deriveFreshnessStatus } from '@/lib/quant-engine';
+import { appendAudit, getDb, resetDb } from '@/lib/store';
 import type { Product } from '@/lib/types';
+
+function normalizeCsvForBackend(rawCsv: string): string {
+  const lines = rawCsv
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return rawCsv;
+  const header = lines[0].toLowerCase();
+  if (header.includes('sku') && header.includes('hpp_idr')) {
+    return rawCsv;
+  }
+  if (header.includes('nama') && header.includes('stok_kg')) {
+    const out = ['sku,name,hpp_idr,normal_price_idr,stock_kg,base_shelf_life_days,freshness_score,unit,units_per_kg'];
+    for (let i = 1; i < lines.length; i++) {
+      const cols = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (cols.length < 6) continue;
+      const [name, stockStr, hppStr, priceStr, , shelfStr] = cols;
+      const shelf = Math.max(1, Number(shelfStr) || 4);
+      const score = shelf <= 2 ? 58 : 88;
+      out.push(`SKU-CSV-${100 + i},${name},${hppStr},${priceStr},${stockStr},${shelf},${score},kg,1`);
+    }
+    return out.join('\n');
+  }
+  return rawCsv;
+}
 
 function parseCsvRows(csvText: string): Product[] {
   const lines = csvText
@@ -23,12 +55,12 @@ function parseCsvRows(csvText: string): Product[] {
     const imageKey: Product['image_key'] = lower.includes('tomat')
       ? 'tomat'
       : lower.includes('bayam')
-      ? 'bayam'
-      : lower.includes('wortel')
-      ? 'wortel'
-      : lower.includes('paprika')
-      ? 'paprika'
-      : 'selada';
+        ? 'bayam'
+        : lower.includes('wortel')
+          ? 'wortel'
+          : lower.includes('paprika')
+            ? 'paprika'
+            : 'selada';
 
     const score = shelf <= 2 ? 58 : 88;
     products.push({
@@ -39,8 +71,8 @@ function parseCsvRows(csvText: string): Product[] {
         imageKey === 'bayam' || imageKey === 'selada'
           ? 'Sayuran Daun'
           : imageKey === 'wortel'
-          ? 'Umbi & Akar'
-          : 'Buah & Sayur Buah',
+            ? 'Umbi & Akar'
+            : 'Buah & Sayur Buah',
       hpp_per_kg: hpp,
       normal_price: normalPrice,
       active_price: normalPrice,
@@ -70,6 +102,49 @@ export async function POST(request: Request) {
       csvText?: string;
       sheetsUrl?: string;
     };
+
+    if (getBackendBaseUrl()) {
+      const bridge = getBridgeState();
+      if (body.mode === 'demo') {
+        bridge.runs = {};
+        bridge.overrides = {};
+        bridge.forceRain = false;
+        const resetRes = await backendFetch<{ products: BackendProductRaw[] }>(
+          '/api/inventory/demo/reset',
+          { method: 'POST' }
+        );
+        return NextResponse.json({
+          ok: true,
+          imported_count: resetRes.products.length,
+          products: (resetRes.products || []).map((p) => mapBackendProduct(p)),
+          message: 'Dataset demo PostgreSQL berhasil dimuat ulang.',
+        });
+      }
+
+      const form = new FormData();
+      if (body.mode === 'sheets' && body.sheetsUrl) {
+        form.append('sheets_url', body.sheetsUrl.trim());
+      } else if (body.csvText) {
+        form.append('csv_text', normalizeCsvForBackend(body.csvText));
+      } else {
+        return NextResponse.json({ ok: false, error: 'Data CSV atau URL Sheets kosong.' }, { status: 400 });
+      }
+
+      const imp = await backendFetch<{
+        imported_count: number;
+        products: BackendProductRaw[];
+      }>('/api/inventory/import', {
+        method: 'POST',
+        body: form,
+      });
+
+      return NextResponse.json({
+        ok: true,
+        imported_count: imp.imported_count,
+        products: (imp.products || []).map((p) => mapBackendProduct(p)),
+        message: `${imp.imported_count} komoditas berhasil diimpor ke database Supabase.`,
+      });
+    }
 
     if (body.mode === 'demo') {
       const db = resetDb();

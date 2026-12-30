@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
-import { appendAudit, getDb } from '@/lib/store';
+import {
+  backendFetch,
+  getBackendBaseUrl,
+  mapBackendProduct,
+  type BackendProductRaw,
+} from '@/lib/backend-bridge';
 import { deriveFreshnessStatus } from '@/lib/quant-engine';
+import { appendAudit, getDb } from '@/lib/store';
 import type { BoundingBox, VisionScanResult } from '@/lib/types';
 
 const SAMPLE_SCANS: Record<
@@ -98,13 +104,13 @@ const SAMPLE_SCANS: Record<
     ],
   },
   rak_kritis: {
-    product_id: 'prod-selada',
-    product_name: 'Selada Keriting Hidroponik',
+    product_id: 'prod-kangkung',
+    product_name: 'Kangkung Hidroponik',
     overall_score: 36,
     summary: 'Kondisi KRITIS: pencokelatan tepi daun dan layu berat pada rak campuran. Wajib penyelamatan cepat.',
     boxes: [
       {
-        label: 'Selada Layu Berat',
+        label: 'Sayur Daun Layu Berat',
         x: 0.10,
         y: 0.16,
         w: 0.38,
@@ -215,6 +221,91 @@ export async function POST(request: Request) {
       pixel_vitality_hint?: number;
     };
 
+    if (getBackendBaseUrl()) {
+      const inv = await backendFetch<{ products: BackendProductRaw[] }>('/api/inventory/demo');
+      const preset = body.sample_key ? SAMPLE_SCANS[body.sample_key] : undefined;
+      const requestedId = body.product_id || preset?.product_id;
+      const targetProd =
+        inv.products.find((p) => p.id === requestedId || p.sku === requestedId) ||
+        (body.sample_key === 'rak_kritis'
+          ? inv.products.find((p) => p.id === 'prod-kangkung')
+          : undefined) ||
+        inv.products[0];
+
+      let scan: VisionScanResult;
+      if (preset) {
+        scan = {
+          id: `scan-${Date.now()}`,
+          sample_key: body.sample_key || 'sample',
+          product_id: targetProd.id,
+          product_name: targetProd.name,
+          overall_score: preset.overall_score,
+          status: deriveFreshnessStatus(preset.overall_score),
+          summary: preset.summary,
+          boxes: preset.boxes,
+          source: 'deterministic_sample',
+          scanned_at: new Date().toISOString(),
+        };
+      } else {
+        const geminiResult = body.image_data_url
+          ? await tryGeminiVision(body.image_data_url, targetProd.name)
+          : null;
+        if (geminiResult) {
+          geminiResult.product_id = targetProd.id;
+          scan = geminiResult;
+        } else {
+          const hint = Math.max(28, Math.min(96, Math.round(body.pixel_vitality_hint ?? 64)));
+          const status = deriveFreshnessStatus(hint);
+          scan = {
+            id: `scan-${Date.now()}`,
+            sample_key: 'custom_upload',
+            product_id: targetProd.id,
+            product_name: targetProd.name,
+            overall_score: hint,
+            status,
+            summary:
+              status === 'SEGAR'
+                ? 'Saturasi pigmen alami tinggi dan permukaan seragam pada foto unggahan.'
+                : status === 'MULAI_LAYU'
+                  ? 'Terdeteksi penurunan kecerahan pigmen dan indikasi layu awal pada foto unggahan.'
+                  : 'Indikasi pencokelatan atau penurunan kesegaran tajam pada foto unggahan. Perlu tindakan cepat.',
+            boxes: [
+              {
+                label: `${targetProd.name} (Area Utama)`,
+                x: 0.16,
+                y: 0.18,
+                w: 0.64,
+                h: 0.62,
+                freshness_score: hint,
+                status,
+                reason: status === 'SEGAR' ? 'Pigmen segar merata' : 'Penurunan warna permukaan terdeteksi',
+              },
+            ],
+            source: 'pixel_heuristic',
+            scanned_at: new Date().toISOString(),
+          };
+        }
+      }
+
+      const obs = await backendFetch<{ products: BackendProductRaw[] }>('/api/vision/observe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sku: targetProd.sku,
+          observed_units: targetProd.stock_units,
+          freshness_score: scan.overall_score,
+          sync_to_shelf: true,
+          note: scan.summary,
+        }),
+      });
+
+      return NextResponse.json({
+        ok: true,
+        scan,
+        products: (obs.products || []).map((p) => mapBackendProduct(p)),
+      });
+    }
+
     const db = getDb();
     let scan: VisionScanResult;
 
@@ -258,8 +349,8 @@ export async function POST(request: Request) {
             status === 'SEGAR'
               ? 'Saturasi pigmen alami tinggi dan permukaan seragam pada foto unggahan.'
               : status === 'MULAI_LAYU'
-              ? 'Terdeteksi penurunan kecerahan pigmen dan indikasi layu awal pada foto unggahan.'
-              : 'Indikasi pencokelatan atau penurunan kesegaran tajam pada foto unggahan. Perlu tindakan cepat.',
+                ? 'Terdeteksi penurunan kecerahan pigmen dan indikasi layu awal pada foto unggahan.'
+                : 'Indikasi pencokelatan atau penurunan kesegaran tajam pada foto unggahan. Perlu tindakan cepat.',
           boxes: [
             {
               label: `${targetProd.name} (Area Utama)`,
@@ -269,10 +360,7 @@ export async function POST(request: Request) {
               h: 0.62,
               freshness_score: hint,
               status,
-              reason:
-                status === 'SEGAR'
-                  ? 'Pigmen segar merata'
-                  : 'Penurunan warna permukaan terdeteksi',
+              reason: status === 'SEGAR' ? 'Pigmen segar merata' : 'Penurunan warna permukaan terdeteksi',
             },
           ],
           source: 'pixel_heuristic',
@@ -281,15 +369,14 @@ export async function POST(request: Request) {
       }
     }
 
-    // Update product freshness & remaining days in DB
     db.products = db.products.map((p) => {
       if (p.id !== scan.product_id) return p;
       const adjustedDays =
         scan.status === 'KRITIS'
           ? Math.min(p.remaining_days, 0.8)
           : scan.status === 'MULAI_LAYU'
-          ? Math.min(p.remaining_days, 1.5)
-          : Math.max(p.remaining_days, 3.5);
+            ? Math.min(p.remaining_days, 1.5)
+            : Math.max(p.remaining_days, 3.5);
       return {
         ...p,
         freshness_score: scan.overall_score,
